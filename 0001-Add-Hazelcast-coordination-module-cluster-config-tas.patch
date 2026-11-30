@@ -1,0 +1,1033 @@
+From d8881da75bb71fdca79d73781fd7dc820369eddf Mon Sep 17 00:00:00 2001
+From: stage3 <stage3@example.com>
+Date: Mon, 30 Nov 2026 23:07:17 +0000
+Subject: [PATCH] Add Hazelcast coordination module: cluster config, task board
+ with leases, shared document store
+
+---
+ coordination/pom.xml                          |  57 +++++++
+ .../coordination/ClusterConfigFactory.java    |  90 +++++++++++
+ .../bigdata/coordination/ClusterNode.java     |  53 +++++++
+ .../bigdata/coordination/DocumentStore.java   |  77 +++++++++
+ .../ulpgc/bigdata/coordination/TaskBoard.java | 133 ++++++++++++++++
+ .../bigdata/coordination/TaskRecord.java      |  96 +++++++++++
+ .../ClusterConfigFactoryTest.java             |  44 +++++
+ .../bigdata/coordination/TaskRecordTest.java  |  60 +++++++
+ docs/COORDINATION.md                          |  41 +++++
+ pom.xml                                       |   1 +
+ scripts/start-worker.ps1                      |  11 +-
+ scripts/start-worker.sh                       |  10 +-
+ worker/pom.xml                                |   5 +
+ .../org/ulpgc/bigdata/worker/InternalApi.java | 150 ++++++++++++++++++
+ .../org/ulpgc/bigdata/worker/WorkerApp.java   |  30 +++-
+ 15 files changed, 853 insertions(+), 5 deletions(-)
+ create mode 100644 coordination/pom.xml
+ create mode 100644 coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterConfigFactory.java
+ create mode 100644 coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterNode.java
+ create mode 100644 coordination/src/main/java/org/ulpgc/bigdata/coordination/DocumentStore.java
+ create mode 100644 coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskBoard.java
+ create mode 100644 coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskRecord.java
+ create mode 100644 coordination/src/test/java/org/ulpgc/bigdata/coordination/ClusterConfigFactoryTest.java
+ create mode 100644 coordination/src/test/java/org/ulpgc/bigdata/coordination/TaskRecordTest.java
+ create mode 100644 docs/COORDINATION.md
+ create mode 100644 worker/src/main/java/org/ulpgc/bigdata/worker/InternalApi.java
+
+diff --git a/coordination/pom.xml b/coordination/pom.xml
+new file mode 100644
+index 0000000..7ea3805
+--- /dev/null
++++ b/coordination/pom.xml
+@@ -0,0 +1,57 @@
++<project xmlns="http://maven.apache.org/POM/4.0.0"
++         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
++         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
++                             http://maven.apache.org/xsd/maven-4.0.0.xsd">
++    <modelVersion>4.0.0</modelVersion>
++
++    <parent>
++        <groupId>org.ulpgc.bigdata</groupId>
++        <artifactId>stage_3_search_engine</artifactId>
++        <version>1.0.0</version>
++        <relativePath>../pom.xml</relativePath>
++    </parent>
++
++    <artifactId>coordination</artifactId>
++
++    <dependencies>
++        <dependency>
++            <groupId>com.hazelcast</groupId>
++            <artifactId>hazelcast</artifactId>
++            <version>5.3.8</version>
++        </dependency>
++        <dependency>
++            <groupId>com.google.code.gson</groupId>
++            <artifactId>gson</artifactId>
++            <version>2.11.0</version>
++        </dependency>
++        <dependency>
++            <groupId>org.slf4j</groupId>
++            <artifactId>slf4j-simple</artifactId>
++            <version>2.0.9</version>
++        </dependency>
++        <dependency>
++            <groupId>org.junit.jupiter</groupId>
++            <artifactId>junit-jupiter</artifactId>
++            <version>5.11.4</version>
++            <scope>test</scope>
++        </dependency>
++    </dependencies>
++
++    <build>
++        <plugins>
++            <plugin>
++                <groupId>org.apache.maven.plugins</groupId>
++                <artifactId>maven-compiler-plugin</artifactId>
++                <version>3.13.0</version>
++                <configuration>
++                    <release>17</release>
++                </configuration>
++            </plugin>
++            <plugin>
++                <groupId>org.apache.maven.plugins</groupId>
++                <artifactId>maven-surefire-plugin</artifactId>
++                <version>3.5.2</version>
++            </plugin>
++        </plugins>
++    </build>
++</project>
+diff --git a/coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterConfigFactory.java b/coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterConfigFactory.java
+new file mode 100644
+index 0000000..7fff2f3
+--- /dev/null
++++ b/coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterConfigFactory.java
+@@ -0,0 +1,90 @@
++package org.ulpgc.bigdata.coordination;
++
++import com.hazelcast.config.Config;
++import com.hazelcast.config.JoinConfig;
++import com.hazelcast.config.NetworkConfig;
++import com.hazelcast.config.TcpIpConfig;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * Builds the Hazelcast configuration from environment variables only.
++ *
++ * HZ_CLUSTER_NAME        cluster name, nodes with different names never join (default search-engine)
++ * HZ_DISCOVERY           tcp (default) | multicast
++ * HZ_MEMBERS             tcp only: comma-separated IPs or ip:port of the nodes (may include this node)
++ * HZ_PORT                local port (default 5701)
++ * HZ_PORT_AUTOINCREMENT  true (default) tries the next ports if busy (needed for 2 nodes on one PC)
++ * HZ_INTERFACE           bind to this interface, wildcards allowed, e.g. 100.*.*.* for Tailscale
++ * HZ_PUBLIC_ADDRESS      address announced to other members when behind NAT/containers
++ * HZ_BACKUP_COUNT        synchronous backups per partition (default 1: survives losing 1 node)
++ */
++public final class ClusterConfigFactory {
++
++    private ClusterConfigFactory() {
++    }
++
++    public static Config build(Map<String, String> env, String workerId) {
++        Config config = new Config();
++        config.setClusterName(value(env, "HZ_CLUSTER_NAME", "search-engine"));
++        config.setProperty("hazelcast.logging.type", "slf4j");
++        config.getMemberAttributeConfig().setAttribute("worker_id", workerId);
++
++        NetworkConfig network = config.getNetworkConfig();
++        network.setPort(Integer.parseInt(value(env, "HZ_PORT", "5701")));
++        network.setPortAutoIncrement(Boolean.parseBoolean(value(env, "HZ_PORT_AUTOINCREMENT", "true")));
++
++        String networkInterface = value(env, "HZ_INTERFACE", "");
++        if (!networkInterface.isEmpty()) {
++            network.getInterfaces().setEnabled(true).addInterface(networkInterface);
++        }
++        String publicAddress = value(env, "HZ_PUBLIC_ADDRESS", "");
++        if (!publicAddress.isEmpty()) {
++            network.setPublicAddress(publicAddress);
++        }
++
++        JoinConfig join = network.getJoin();
++        join.getAutoDetectionConfig().setEnabled(false);
++        String discovery = value(env, "HZ_DISCOVERY", "tcp").toLowerCase(Locale.ROOT);
++        switch (discovery) {
++            case "multicast" -> {
++                join.getTcpIpConfig().setEnabled(false);
++                join.getMulticastConfig().setEnabled(true);
++            }
++            case "tcp" -> {
++                join.getMulticastConfig().setEnabled(false);
++                TcpIpConfig tcp = join.getTcpIpConfig();
++                tcp.setEnabled(true);
++                for (String member : parseMembers(value(env, "HZ_MEMBERS", ""))) {
++                    tcp.addMember(member);
++                }
++            }
++            default -> throw new IllegalArgumentException(
++                    "HZ_DISCOVERY must be 'tcp' or 'multicast', got '" + discovery + "'");
++        }
++
++        int backups = Integer.parseInt(value(env, "HZ_BACKUP_COUNT", "1"));
++        config.getMapConfig("default").setBackupCount(backups).setAsyncBackupCount(0);
++        return config;
++    }
++
++    public static List<String> parseMembers(String members) {
++        List<String> result = new ArrayList<>();
++        if (members == null) return result;
++        for (String member : members.split(",")) {
++            String trimmed = member.trim();
++            if (!trimmed.isEmpty()) {
++                result.add(trimmed);
++            }
++        }
++        return result;
++    }
++
++    private static String value(Map<String, String> env, String name, String fallback) {
++        String raw = env.get(name);
++        return raw == null || raw.isBlank() ? fallback : raw.trim();
++    }
++}
+diff --git a/coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterNode.java b/coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterNode.java
+new file mode 100644
+index 0000000..ffece5b
+--- /dev/null
++++ b/coordination/src/main/java/org/ulpgc/bigdata/coordination/ClusterNode.java
+@@ -0,0 +1,53 @@
++package org.ulpgc.bigdata.coordination;
++
++import com.hazelcast.config.Config;
++import com.hazelcast.core.Hazelcast;
++import com.hazelcast.core.HazelcastInstance;
++import com.hazelcast.cluster.Member;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** One Hazelcast member living inside a worker process. */
++public final class ClusterNode implements AutoCloseable {
++
++    private final HazelcastInstance instance;
++
++    private ClusterNode(HazelcastInstance instance) {
++        this.instance = instance;
++    }
++
++    public static ClusterNode start(Map<String, String> env, String workerId) {
++        Config config = ClusterConfigFactory.build(env, workerId);
++        return new ClusterNode(Hazelcast.newHazelcastInstance(config));
++    }
++
++    public HazelcastInstance instance() {
++        return instance;
++    }
++
++    public int size() {
++        return instance.getCluster().getMembers().size();
++    }
++
++    /** Which members the cluster currently has (evidence for the report). */
++    public List<Map<String, Object>> members() {
++        List<Map<String, Object>> result = new ArrayList<>();
++        for (Member member : instance.getCluster().getMembers()) {
++            Map<String, Object> info = new LinkedHashMap<>();
++            info.put("address", member.getAddress().getHost() + ":" + member.getAddress().getPort());
++            info.put("worker_id", member.getAttribute("worker_id"));
++            info.put("uuid", member.getUuid().toString());
++            info.put("local", member.localMember());
++            result.add(info);
++        }
++        return result;
++    }
++
++    @Override
++    public void close() {
++        instance.shutdown();
++    }
++}
+diff --git a/coordination/src/main/java/org/ulpgc/bigdata/coordination/DocumentStore.java b/coordination/src/main/java/org/ulpgc/bigdata/coordination/DocumentStore.java
+new file mode 100644
+index 0000000..c58e87a
+--- /dev/null
++++ b/coordination/src/main/java/org/ulpgc/bigdata/coordination/DocumentStore.java
+@@ -0,0 +1,77 @@
++package org.ulpgc.bigdata.coordination;
++
++import com.google.gson.Gson;
++import com.hazelcast.core.HazelcastInstance;
++import com.hazelcast.map.IMap;
++
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.Optional;
++import java.util.Set;
++import java.util.TreeSet;
++
++/**
++ * Documents (book texts) in a distributed map with backups, so any worker can read a
++ * document another worker stored, without copying files by hand.
++ * Every document carries a SHA-256 checksum for the integrity checks.
++ */
++public final class DocumentStore {
++
++    public static final String MAP_NAME = "documents";
++    private static final Gson GSON = new Gson();
++
++    public static final class Doc {
++        public int bookId;
++        public String text;
++        public String sha256;
++        public long bytes;
++        public String storedBy;
++        public long storedAt;
++    }
++
++    private final IMap<Integer, String> map;
++
++    public DocumentStore(HazelcastInstance hazelcast) {
++        this.map = hazelcast.getMap(MAP_NAME);
++    }
++
++    public Doc put(int bookId, String text, String workerId) {
++        Doc doc = new Doc();
++        doc.bookId = bookId;
++        doc.text = text;
++        doc.sha256 = sha256(text);
++        doc.bytes = text.getBytes(StandardCharsets.UTF_8).length;
++        doc.storedBy = workerId;
++        doc.storedAt = System.currentTimeMillis();
++        map.set(bookId, GSON.toJson(doc));
++        return doc;
++    }
++
++    public Optional<Doc> get(int bookId) {
++        String json = map.get(bookId);
++        return json == null ? Optional.empty() : Optional.of(GSON.fromJson(json, Doc.class));
++    }
++
++    public boolean contains(int bookId) {
++        return map.containsKey(bookId);
++    }
++
++    public Set<Integer> ids() {
++        return new TreeSet<>(map.keySet());
++    }
++
++    public static String sha256(String text) {
++        try {
++            byte[] hash = MessageDigest.getInstance("SHA-256")
++                    .digest(text.getBytes(StandardCharsets.UTF_8));
++            StringBuilder hex = new StringBuilder();
++            for (byte b : hash) {
++                hex.append(String.format("%02x", b));
++            }
++            return hex.toString();
++        } catch (NoSuchAlgorithmException e) {
++            throw new IllegalStateException("SHA-256 not available", e);
++        }
++    }
++}
+diff --git a/coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskBoard.java b/coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskBoard.java
+new file mode 100644
+index 0000000..bc3c1c4
+--- /dev/null
++++ b/coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskBoard.java
+@@ -0,0 +1,133 @@
++package org.ulpgc.bigdata.coordination;
++
++import com.hazelcast.core.HazelcastInstance;
++import com.hazelcast.map.IMap;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Optional;
++import java.util.concurrent.TimeUnit;
++import java.util.function.Supplier;
++
++/**
++ * Shared task board stored in a distributed map (with backups on another member).
++ *
++ * - submit() is idempotent: the same task key is stored once (no duplicate downloads).
++ * - claimNext() is atomic per task (per-key lock) and gives the worker a lease.
++ * - If a worker dies, its lease expires and another worker takes the task over.
++ * - complete()/fail()/heartbeat() are accepted only from the current owner, so a
++ *   worker that lost its lease cannot overwrite the result of the one that took over.
++ * - Time comes from the cluster clock, so lease checks do not depend on each PC's clock.
++ */
++public final class TaskBoard {
++
++    public static final String MAP_NAME = "tasks";
++
++    private final HazelcastInstance hazelcast;
++    private final IMap<String, String> map;
++    private final long leaseMs;
++    private final int maxAttempts;
++
++    public TaskBoard(HazelcastInstance hazelcast, long leaseMs, int maxAttempts) {
++        this.hazelcast = hazelcast;
++        this.map = hazelcast.getMap(MAP_NAME);
++        this.leaseMs = leaseMs;
++        this.maxAttempts = maxAttempts;
++    }
++
++    private long now() {
++        return hazelcast.getCluster().getClusterTime();
++    }
++
++    /** @return true if the task was new, false if it already existed. */
++    public boolean submit(String type, int bookId) {
++        TaskRecord record = TaskRecord.create(type, bookId, now());
++        return map.putIfAbsent(record.key, record.toJson()) == null;
++    }
++
++    public Optional<TaskRecord> get(String type, int bookId) {
++        String json = map.get(TaskRecord.keyOf(type, bookId));
++        return json == null ? Optional.empty() : Optional.of(TaskRecord.fromJson(json));
++    }
++
++    public List<TaskRecord> all() {
++        List<TaskRecord> records = new ArrayList<>();
++        for (String json : map.values()) {
++            records.add(TaskRecord.fromJson(json));
++        }
++        records.sort((a, b) -> a.key.compareTo(b.key));
++        return records;
++    }
++
++    public Optional<TaskRecord> claimNext(String type, String workerId) {
++        String prefix = type + ":";
++        for (String key : new ArrayList<>(map.keySet())) {
++            if (!key.startsWith(prefix)) continue;
++            Optional<TaskRecord> claimed = tryClaim(key, workerId);
++            if (claimed.isPresent()) return claimed;
++        }
++        return Optional.empty();
++    }
++
++    public boolean heartbeat(String type, int bookId, String workerId) {
++        return update(TaskRecord.keyOf(type, bookId), workerId,
++                record -> record.heartbeat(now(), leaseMs));
++    }
++
++    public boolean complete(String type, int bookId, String workerId, String result) {
++        return update(TaskRecord.keyOf(type, bookId), workerId,
++                record -> record.complete(result, now()));
++    }
++
++    public boolean fail(String type, int bookId, String workerId, String message) {
++        return update(TaskRecord.keyOf(type, bookId), workerId,
++                record -> record.fail(message, now(), maxAttempts));
++    }
++
++    private Optional<TaskRecord> tryClaim(String key, String workerId) {
++        return withLock(key, Optional.<TaskRecord>empty(), () -> {
++            String json = map.get(key);
++            if (json == null) return Optional.<TaskRecord>empty();
++            TaskRecord record = TaskRecord.fromJson(json);
++            long now = now();
++            if (!record.claimable(now)) return Optional.<TaskRecord>empty();
++            if (record.attempts >= maxAttempts) {
++                record.markFailed("Gave up after " + record.attempts + " attempts", now);
++                map.set(key, record.toJson());
++                return Optional.<TaskRecord>empty();
++            }
++            record.claim(workerId, now, leaseMs);
++            map.set(key, record.toJson());
++            return Optional.of(record);
++        });
++    }
++
++    private boolean update(String key, String workerId, java.util.function.Consumer<TaskRecord> change) {
++        return withLock(key, Boolean.FALSE, () -> {
++            String json = map.get(key);
++            if (json == null) return Boolean.FALSE;
++            TaskRecord record = TaskRecord.fromJson(json);
++            if (!record.ownedBy(workerId)) return Boolean.FALSE;
++            change.accept(record);
++            map.set(key, record.toJson());
++            return Boolean.TRUE;
++        });
++    }
++
++    /** Runs the action holding the per-key lock; the lock lease frees it if this process dies. */
++    private <T> T withLock(String key, T onBusy, Supplier<T> action) {
++        boolean locked = false;
++        try {
++            locked = map.tryLock(key, 2, TimeUnit.SECONDS, 10, TimeUnit.SECONDS);
++            if (!locked) return onBusy;
++            return action.get();
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            return onBusy;
++        } finally {
++            if (locked) {
++                map.unlock(key);
++            }
++        }
++    }
++}
+diff --git a/coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskRecord.java b/coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskRecord.java
+new file mode 100644
+index 0000000..bbd3c17
+--- /dev/null
++++ b/coordination/src/main/java/org/ulpgc/bigdata/coordination/TaskRecord.java
+@@ -0,0 +1,96 @@
++package org.ulpgc.bigdata.coordination;
++
++import com.google.gson.Gson;
++
++/**
++ * State of one unit of work (e.g. "ingest:1342"). Pure logic, no Hazelcast here.
++ *
++ * PENDING -> CLAIMED (owner + lease) -> DONE
++ *                     \-> lease expired -> claimable again (attempts + 1)
++ *                     \-> fail() -> PENDING, or FAILED when attempts are exhausted
++ */
++public final class TaskRecord {
++
++    public enum State { PENDING, CLAIMED, DONE, FAILED }
++
++    private static final Gson GSON = new Gson();
++
++    public String key;
++    public String type;
++    public int bookId;
++    public State state;
++    public String owner;
++    public int attempts;
++    public long leaseUntil;
++    public long createdAt;
++    public long updatedAt;
++    public String error;
++    public String result;
++
++    public static String keyOf(String type, int bookId) {
++        return type + ":" + bookId;
++    }
++
++    public static TaskRecord create(String type, int bookId, long now) {
++        TaskRecord record = new TaskRecord();
++        record.key = keyOf(type, bookId);
++        record.type = type;
++        record.bookId = bookId;
++        record.state = State.PENDING;
++        record.createdAt = now;
++        record.updatedAt = now;
++        return record;
++    }
++
++    /** Free to take: never claimed, or claimed but the owner stopped renewing the lease. */
++    public boolean claimable(long now) {
++        return state == State.PENDING || (state == State.CLAIMED && leaseUntil < now);
++    }
++
++    public boolean ownedBy(String worker) {
++        return state == State.CLAIMED && worker != null && worker.equals(owner);
++    }
++
++    public void claim(String worker, long now, long leaseMs) {
++        state = State.CLAIMED;
++        owner = worker;
++        attempts++;
++        leaseUntil = now + leaseMs;
++        updatedAt = now;
++    }
++
++    public void heartbeat(long now, long leaseMs) {
++        leaseUntil = now + leaseMs;
++        updatedAt = now;
++    }
++
++    public void complete(String resultText, long now) {
++        state = State.DONE;
++        result = resultText;
++        error = null;
++        updatedAt = now;
++    }
++
++    /** Releases the task for a retry, or gives up when attempts are exhausted. */
++    public void fail(String message, long now, int maxAttempts) {
++        error = message;
++        owner = null;
++        state = attempts >= maxAttempts ? State.FAILED : State.PENDING;
++        updatedAt = now;
++    }
++
++    public void markFailed(String message, long now) {
++        error = message;
++        owner = null;
++        state = State.FAILED;
++        updatedAt = now;
++    }
++
++    public String toJson() {
++        return GSON.toJson(this);
++    }
++
++    public static TaskRecord fromJson(String json) {
++        return GSON.fromJson(json, TaskRecord.class);
++    }
++}
+diff --git a/coordination/src/test/java/org/ulpgc/bigdata/coordination/ClusterConfigFactoryTest.java b/coordination/src/test/java/org/ulpgc/bigdata/coordination/ClusterConfigFactoryTest.java
+new file mode 100644
+index 0000000..7c77204
+--- /dev/null
++++ b/coordination/src/test/java/org/ulpgc/bigdata/coordination/ClusterConfigFactoryTest.java
+@@ -0,0 +1,44 @@
++package org.ulpgc.bigdata.coordination;
++
++import com.hazelcast.config.Config;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class ClusterConfigFactoryTest {
++
++    @Test
++    void tcpIsTheDefaultAndUsesTheMemberList() {
++        Config config = ClusterConfigFactory.build(
++                Map.of("HZ_MEMBERS", "100.1.1.1, 100.1.1.2"), "w1");
++        var join = config.getNetworkConfig().getJoin();
++        assertTrue(join.getTcpIpConfig().isEnabled());
++        assertFalse(join.getMulticastConfig().isEnabled());
++        assertEquals(List.of("100.1.1.1", "100.1.1.2"), join.getTcpIpConfig().getMembers());
++    }
++
++    @Test
++    void multicastCanBeSelected() {
++        Config config = ClusterConfigFactory.build(Map.of("HZ_DISCOVERY", "multicast"), "w1");
++        var join = config.getNetworkConfig().getJoin();
++        assertTrue(join.getMulticastConfig().isEnabled());
++        assertFalse(join.getTcpIpConfig().isEnabled());
++    }
++
++    @Test
++    void rejectsUnknownDiscovery() {
++        assertThrows(IllegalArgumentException.class,
++                () -> ClusterConfigFactory.build(Map.of("HZ_DISCOVERY", "magic"), "w1"));
++    }
++
++    @Test
++    void parsesMemberList() {
++        assertEquals(List.of("a", "b:5702"), ClusterConfigFactory.parseMembers(" a , ,b:5702 "));
++    }
++}
+diff --git a/coordination/src/test/java/org/ulpgc/bigdata/coordination/TaskRecordTest.java b/coordination/src/test/java/org/ulpgc/bigdata/coordination/TaskRecordTest.java
+new file mode 100644
+index 0000000..075e9dc
+--- /dev/null
++++ b/coordination/src/test/java/org/ulpgc/bigdata/coordination/TaskRecordTest.java
+@@ -0,0 +1,60 @@
++package org.ulpgc.bigdata.coordination;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class TaskRecordTest {
++
++    @Test
++    void claimedTaskIsNotClaimableUntilLeaseExpires() {
++        TaskRecord task = TaskRecord.create("ingest", 1342, 1000);
++        assertTrue(task.claimable(1000));
++
++        task.claim("worker-a", 1000, 500);
++        assertFalse(task.claimable(1200));
++        assertTrue(task.ownedBy("worker-a"));
++        assertTrue(task.claimable(1501));
++    }
++
++    @Test
++    void takeoverIncrementsAttemptsAndChangesOwner() {
++        TaskRecord task = TaskRecord.create("index", 5, 0);
++        task.claim("worker-a", 0, 100);
++        task.claim("worker-b", 200, 100);
++        assertEquals(2, task.attempts);
++        assertFalse(task.ownedBy("worker-a"));
++        assertTrue(task.ownedBy("worker-b"));
++    }
++
++    @Test
++    void failRetriesUntilAttemptsAreExhausted() {
++        TaskRecord task = TaskRecord.create("ingest", 7, 0);
++        task.claim("w", 0, 100);
++        task.fail("boom", 10, 2);
++        assertEquals(TaskRecord.State.PENDING, task.state);
++
++        task.claim("w", 20, 100);
++        task.fail("boom", 30, 2);
++        assertEquals(TaskRecord.State.FAILED, task.state);
++    }
++
++    @Test
++    void jsonRoundTripKeepsState() {
++        TaskRecord task = TaskRecord.create("ingest", 9, 42);
++        task.claim("w", 42, 100);
++        TaskRecord copy = TaskRecord.fromJson(task.toJson());
++        assertEquals("ingest:9", copy.key);
++        assertEquals(TaskRecord.State.CLAIMED, copy.state);
++        assertEquals("w", copy.owner);
++    }
++
++    @Test
++    void checksumIsStable() {
++        assertEquals(DocumentStore.sha256("abc"), DocumentStore.sha256("abc"));
++        assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
++                DocumentStore.sha256("abc"));
++    }
++}
+diff --git a/docs/COORDINATION.md b/docs/COORDINATION.md
+new file mode 100644
+index 0000000..1bcf8cf
+--- /dev/null
++++ b/docs/COORDINATION.md
+@@ -0,0 +1,41 @@
++# Coordinación con Hazelcast
++
++Hazelcast corre dentro de cada worker (no hay servidor aparte). Es un componente **compartido por los dos diseños**
++(A: copias locales del índice, B: índice distribuido); debe declararse así en el informe.
++
++## Variables de entorno
++| Variable | Significado | Por defecto |
++|---|---|---|
++| `HZ_ENABLED` | `false` arranca el worker sin clúster | `true` |
++| `HZ_DISCOVERY` | `tcp` o `multicast` | `tcp` |
++| `HZ_MEMBERS` | (tcp) IPs de los nodos separadas por comas | vacío |
++| `HZ_PORT` | puerto local | `5701` |
++| `HZ_INTERFACE` | interfaz a usar, admite comodines (`100.*.*.*` para Tailscale) | todas |
++| `HZ_PUBLIC_ADDRESS` | dirección que se anuncia a los demás | automática |
++| `HZ_BACKUP_COUNT` | copias de cada partición (1 = tolera perder 1 nodo) | `1` |
++| `HZ_CLUSTER_NAME` | nombre del clúster | `search-engine` |
++| `TASK_LEASE_MS` | tiempo que un worker "posee" una tarea sin renovar | `30000` |
++| `TASK_MAX_ATTEMPTS` | intentos antes de marcar la tarea como FAILED | `3` |
++
++## Qué garantiza el tablero de tareas
++- `POST /internal/tasks/{ingest|index}/{id}` es idempotente: la misma tarea se guarda una sola vez (sin descargas duplicadas).
++- `POST /internal/claims/{type}` reclama una tarea de forma atómica y da un *lease*.
++- Si el worker cae, el lease caduca y otro worker la reclama (el contador `attempts` sube).
++- Solo el dueño actual puede completar o renovar: un worker que perdió el lease recibe 409 y no pisa el resultado.
++- El reloj usado es el del clúster, no el de cada PC.
++
++## Documentos compartidos
++`PUT /internal/documents/{id}` guarda un texto con su SHA-256; `GET /internal/documents/{id}` lo lee desde **cualquier** worker.
++
++## Límites a declarar
++- Con `HZ_BACKUP_COUNT=1` se tolera perder 1 nodo; perder 2 a la vez puede perder particiones (test de límite).
++- Los datos viven en memoria: si cae todo el clúster se pierden (persistencia en disco pendiente).
++- Las rutas `/internal/*` no deben exponerse por el gateway público.
++
++## Probar con dos máquinas (Tailscale)
++Máquina A (IP 100.64.0.1) y B (100.64.0.2), en ambas:
++```
++$env:HZ_MEMBERS="100.64.0.1,100.64.0.2"; $env:HZ_INTERFACE="100.*.*.*"
++```
++Comprobar puertos antes de arrancar: `Test-NetConnection <ip> -Port 5701`.
++Resultado esperado: `GET /internal/cluster/members` en cualquiera muestra `size: 2`.
+diff --git a/pom.xml b/pom.xml
+index cde0db4..e05c8ca 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -15,6 +15,7 @@
+ 
+     <modules>
+         <module>common</module>
++        <module>coordination</module>
+         <module>control-module</module>
+         <module>ingestion-service</module>
+         <module>indexing-service</module>
+diff --git a/scripts/start-worker.ps1 b/scripts/start-worker.ps1
+index f2d42b6..17e9984 100644
+--- a/scripts/start-worker.ps1
++++ b/scripts/start-worker.ps1
+@@ -5,5 +5,14 @@ $jar = (Get-ChildItem "worker\target\worker-*-shaded.jar" | Select-Object -First
+ New-Item -ItemType Directory -Force logs | Out-Null
+ $port = if ($env:WORKER_PORT) { $env:WORKER_PORT } else { "7010" }
+ if (-not $env:WORKER_ID) { $env:WORKER_ID = "$env:COMPUTERNAME-$port" }
++# Flags recommended by Hazelcast for Java 17
++$hzJvm = @(
++  "--add-modules", "java.se",
++  "--add-exports", "java.base/jdk.internal.ref=ALL-UNNAMED",
++  "--add-opens", "java.base/java.lang=ALL-UNNAMED",
++  "--add-opens", "java.base/sun.nio.ch=ALL-UNNAMED",
++  "--add-opens", "java.management/sun.management=ALL-UNNAMED",
++  "--add-opens", "jdk.management/com.sun.management.internal=ALL-UNNAMED"
++)
+ # stdout (JSON lines) goes to the log file; stderr stays in the console
+-& java -jar $jar | Tee-Object -FilePath "logs\$($env:WORKER_ID).log" -Append
++& java @hzJvm -jar $jar | Tee-Object -FilePath "logs\$($env:WORKER_ID).log" -Append
+diff --git a/scripts/start-worker.sh b/scripts/start-worker.sh
+index d47bfac..ade8217 100755
+--- a/scripts/start-worker.sh
++++ b/scripts/start-worker.sh
+@@ -1,10 +1,16 @@
+ #!/usr/bin/env bash
+ # Usage: WORKER_ROLES=ingest,index,search WORKER_PORT=7010 ./scripts/start-worker.sh
+-# Logs: stdout (JSON lines) -> logs/<worker_id>.log ; Javalin/slf4j output -> stderr.
++# Logs: stdout (JSON lines) -> logs/<worker_id>.log ; Javalin/Hazelcast output -> stderr.
+ set -euo pipefail
+ cd "$(dirname "$0")/.."
+ JAR=$(ls worker/target/worker-*-shaded.jar | head -n 1)
+ mkdir -p logs
+ WORKER_ID="${WORKER_ID:-$(hostname)-${WORKER_PORT:-7010}}"
+ export WORKER_ID
+-exec java -jar "$JAR" >> "logs/${WORKER_ID}.log"
++# Flags recommended by Hazelcast for Java 17
++HZ_JVM="--add-modules java.se --add-exports java.base/jdk.internal.ref=ALL-UNNAMED \
++--add-opens java.base/java.lang=ALL-UNNAMED --add-opens java.base/sun.nio.ch=ALL-UNNAMED \
++--add-opens java.management/sun.management=ALL-UNNAMED \
++--add-opens jdk.management/com.sun.management.internal=ALL-UNNAMED"
++# shellcheck disable=SC2086
++exec java $HZ_JVM -jar "$JAR" >> "logs/${WORKER_ID}.log"
+diff --git a/worker/pom.xml b/worker/pom.xml
+index 414bc03..09a923c 100644
+--- a/worker/pom.xml
++++ b/worker/pom.xml
+@@ -19,6 +19,11 @@
+             <artifactId>common</artifactId>
+             <version>${project.version}</version>
+         </dependency>
++        <dependency>
++            <groupId>org.ulpgc.bigdata</groupId>
++            <artifactId>coordination</artifactId>
++            <version>${project.version}</version>
++        </dependency>
+         <dependency>
+             <groupId>org.ulpgc.bigdata</groupId>
+             <artifactId>ingestion-service</artifactId>
+diff --git a/worker/src/main/java/org/ulpgc/bigdata/worker/InternalApi.java b/worker/src/main/java/org/ulpgc/bigdata/worker/InternalApi.java
+new file mode 100644
+index 0000000..6e8360f
+--- /dev/null
++++ b/worker/src/main/java/org/ulpgc/bigdata/worker/InternalApi.java
+@@ -0,0 +1,150 @@
++package org.ulpgc.bigdata.worker;
++
++import io.javalin.Javalin;
++import io.javalin.http.Context;
++import org.ulpgc.bigdata.coordination.ClusterNode;
++import org.ulpgc.bigdata.coordination.DocumentStore;
++import org.ulpgc.bigdata.coordination.TaskBoard;
++import org.ulpgc.bigdata.coordination.TaskRecord;
++
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++
++/**
++ * Internal coordination endpoints, all under /internal. They are not part of the public
++ * search API: the gateway must not route /internal to the outside.
++ */
++final class InternalApi {
++
++    private static final List<String> TASK_TYPES = List.of("ingest", "index");
++
++    private InternalApi() {
++    }
++
++    static void register(Javalin app, ClusterNode cluster, TaskBoard board,
++                         DocumentStore documents, String workerId) {
++
++        app.get("/internal/cluster/members", ctx -> ctx.json(Map.of(
++                "size", cluster.size(), "members", cluster.members())));
++
++        // ---- task board
++        app.post("/internal/tasks/{type}/{book_id}", ctx -> {
++            String type = taskType(ctx);
++            Integer bookId = bookId(ctx);
++            if (type == null || bookId == null) return;
++            boolean created = board.submit(type, bookId);
++            ctx.json(Map.of("key", TaskRecord.keyOf(type, bookId), "created", created));
++        });
++
++        app.get("/internal/tasks", ctx -> ctx.json(board.all()));
++
++        app.get("/internal/tasks/{type}/{book_id}", ctx -> {
++            String type = taskType(ctx);
++            Integer bookId = bookId(ctx);
++            if (type == null || bookId == null) return;
++            Optional<TaskRecord> task = board.get(type, bookId);
++            if (task.isPresent()) {
++                ctx.json(task.get());
++            } else {
++                ctx.status(404).json(Map.of("error", "Task not found"));
++            }
++        });
++
++        // ---- claiming (what a worker loop does; exposed so it can be tested by hand)
++        app.post("/internal/claims/{type}", ctx -> {
++            String type = taskType(ctx);
++            if (type == null) return;
++            Optional<TaskRecord> task = board.claimNext(type, workerId);
++            if (task.isPresent()) {
++                ctx.json(task.get());
++            } else {
++                ctx.status(204);
++            }
++        });
++
++        app.post("/internal/claims/{type}/{book_id}/heartbeat", ctx -> {
++            String type = taskType(ctx);
++            Integer bookId = bookId(ctx);
++            if (type == null || bookId == null) return;
++            answer(ctx, board.heartbeat(type, bookId, workerId));
++        });
++
++        app.post("/internal/claims/{type}/{book_id}/complete", ctx -> {
++            String type = taskType(ctx);
++            Integer bookId = bookId(ctx);
++            if (type == null || bookId == null) return;
++            answer(ctx, board.complete(type, bookId, workerId, "done by " + workerId));
++        });
++
++        // ---- shared documents
++        app.put("/internal/documents/{book_id}", ctx -> {
++            Integer bookId = bookId(ctx);
++            if (bookId == null) return;
++            String body = ctx.body();
++            if (body.isBlank()) {
++                ctx.status(400).json(Map.of("error", "Empty document"));
++                return;
++            }
++            DocumentStore.Doc doc = documents.put(bookId, body, workerId);
++            ctx.json(summary(doc));
++        });
++
++        app.get("/internal/documents/{book_id}", ctx -> {
++            Integer bookId = bookId(ctx);
++            if (bookId == null) return;
++            Optional<DocumentStore.Doc> doc = documents.get(bookId);
++            if (doc.isEmpty()) {
++                ctx.status(404).json(Map.of("error", "Document not found"));
++            } else if ("true".equals(ctx.queryParam("text"))) {
++                ctx.json(doc.get());
++            } else {
++                ctx.json(summary(doc.get()));
++            }
++        });
++
++        app.get("/internal/documents", ctx -> ctx.json(Map.of("ids", documents.ids())));
++    }
++
++    private static Map<String, Object> summary(DocumentStore.Doc doc) {
++        Map<String, Object> info = new LinkedHashMap<>();
++        info.put("book_id", doc.bookId);
++        info.put("sha256", doc.sha256);
++        info.put("bytes", doc.bytes);
++        info.put("stored_by", doc.storedBy);
++        info.put("stored_at", doc.storedAt);
++        return info;
++    }
++
++    private static void answer(Context ctx, boolean accepted) {
++        if (accepted) {
++            ctx.json(Map.of("accepted", true));
++        } else {
++            ctx.status(409).json(Map.of("accepted", false,
++                    "error", "This worker does not own the task (never claimed, or lease lost)"));
++        }
++    }
++
++    /** @return the task type, or null after answering 400. */
++    private static String taskType(Context ctx) {
++        String type = ctx.pathParam("type");
++        if (!TASK_TYPES.contains(type)) {
++            ctx.status(400).json(Map.of("error", "type must be one of " + TASK_TYPES));
++            return null;
++        }
++        return type;
++    }
++
++    /** @return the book id, or null after answering 400. */
++    private static Integer bookId(Context ctx) {
++        try {
++            int id = Integer.parseInt(ctx.pathParam("book_id"));
++            if (id > 0) return id;
++        } catch (NumberFormatException ignored) {
++            // falls through to the 400 below
++        }
++        ctx.status(400).json(Map.of("error", "book_id must be a positive number"));
++        return null;
++    }
++}
+diff --git a/worker/src/main/java/org/ulpgc/bigdata/worker/WorkerApp.java b/worker/src/main/java/org/ulpgc/bigdata/worker/WorkerApp.java
+index 80deea4..06fcdde 100644
+--- a/worker/src/main/java/org/ulpgc/bigdata/worker/WorkerApp.java
++++ b/worker/src/main/java/org/ulpgc/bigdata/worker/WorkerApp.java
+@@ -5,8 +5,12 @@ import io.javalin.Javalin;
+ import org.ulpgc.bigdata.common.NodeContext;
+ import org.ulpgc.bigdata.common.RequestTracing;
+ import org.ulpgc.bigdata.common.StructuredLog;
++import org.ulpgc.bigdata.coordination.ClusterNode;
++import org.ulpgc.bigdata.coordination.DocumentStore;
++import org.ulpgc.bigdata.coordination.TaskBoard;
+ 
+ import java.io.IOException;
++import java.util.LinkedHashMap;
+ import java.util.Map;
+ import java.util.Set;
+ 
+@@ -18,6 +22,9 @@ import java.util.Set;
+  *   WORKER_PORT   HTTP port (default 7010)
+  *   WORKER_ID     worker identity (default {hostname}-{port})
+  *   NODE_HOSTNAME optional hostname override
++ *   HZ_ENABLED    false = run without the cluster (default true); other HZ_* in ClusterConfigFactory
++ *   TASK_LEASE_MS lease given to a worker that claims a task (default 30000)
++ *   TASK_MAX_ATTEMPTS attempts before a task is marked FAILED (default 3)
+  *
+  * A role that is not enabled has no routes (HTTP 404).
+  */
+@@ -26,6 +33,12 @@ public final class WorkerApp {
+     private WorkerApp() {
+     }
+ 
++    private static Map<String, Object> info(NodeContext node, ClusterNode cluster) {
++        Map<String, Object> info = new LinkedHashMap<>(node.describe());
++        info.put("cluster_size", cluster == null ? null : cluster.size());
++        return info;
++    }
++
+     public static void main(String[] args) throws IOException {
+         Map<String, String> env = System.getenv();
+         Set<String> roles = Roles.parse(env.getOrDefault("WORKER_ROLES", "ingest,index,search"));
+@@ -38,8 +51,21 @@ public final class WorkerApp {
+ 
+         RequestTracing.install(app, node);
+ 
+-        app.get("/health", ctx -> ctx.json(node.describe()));
+-        app.get("/worker/info", ctx -> ctx.json(node.describe()));
++        ClusterNode cluster = null;
++        if (!"false".equalsIgnoreCase(env.getOrDefault("HZ_ENABLED", "true"))) {
++            cluster = ClusterNode.start(env, node.workerId());
++            ClusterNode started = cluster;
++            Runtime.getRuntime().addShutdownHook(new Thread(started::close));
++            TaskBoard board = new TaskBoard(cluster.instance(),
++                    Long.parseLong(env.getOrDefault("TASK_LEASE_MS", "30000")),
++                    Integer.parseInt(env.getOrDefault("TASK_MAX_ATTEMPTS", "3")));
++            DocumentStore documents = new DocumentStore(cluster.instance());
++            InternalApi.register(app, cluster, board, documents, node.workerId());
++        }
++        final ClusterNode clusterForInfo = cluster;
++
++        app.get("/health", ctx -> ctx.json(info(node, clusterForInfo)));
++        app.get("/worker/info", ctx -> ctx.json(info(node, clusterForInfo)));
+ 
+         if (roles.contains(Roles.INGEST)) {
+             org.ulpgc.bigdata.ingestion.App.registerRoutes(app);
+-- 
+2.43.0
+
