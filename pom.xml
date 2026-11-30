@@ -14,9 +14,11 @@
     </properties>
 
     <modules>
+        <module>common</module>
         <module>control-module</module>
         <module>ingestion-service</module>
         <module>indexing-service</module>
         <module>search-service</module>
+        <module>worker</module>
     </modules>
 </project>

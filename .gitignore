@@ -49,3 +49,6 @@ datamarts/
 # Resultados crudos locales (los resultados que se reportan van en docs/ o results/ con force-add)
 *.local.csv
 /integration-benchmark.csv
+
+# Logs de workers (la evidencia que se reporta se copia a results/)
+/logs/

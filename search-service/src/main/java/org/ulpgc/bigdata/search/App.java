@@ -9,7 +9,6 @@ import java.util.Map;
 public class App {
     public static void main(String[] args) {
         int port = Integer.parseInt(System.getenv().getOrDefault("SEARCH_PORT", "7003"));
-        SearchService service = new SearchService();
         Gson gson = new Gson();
         Javalin app = Javalin.create(config -> {
             config.http.defaultContentType = "application/json";
@@ -18,6 +17,18 @@ public class App {
 
         app.get("/health", ctx -> ctx.json(Map.of(
                 "service", "search-service", "status", "running")));
+
+        registerRoutes(app);
+
+        app.start(port);
+    }
+
+    /**
+     * Registers the search endpoints (without /health) on an existing
+     * Javalin instance. Used by this service and by the generic worker.
+     */
+    public static void registerRoutes(Javalin app) {
+        SearchService service = new SearchService();
         app.get("/search", ctx -> {
             String query = ctx.queryParam("q");
             Integer year = parseInteger(ctx.queryParam("year"));
@@ -34,6 +45,7 @@ public class App {
                 return;
             }
             try {
+                ctx.contentType("application/json");
                 ctx.result(service.search(query, ctx.queryParam("author"),
                         ctx.queryParam("language"), year,
                         offset == null ? 0 : offset, limit == null ? 20 : limit));
@@ -49,7 +61,6 @@ public class App {
         app.get("/search/{word}", ctx -> ctx.redirect(
                 "/search?q=" + java.net.URLEncoder.encode(
                         ctx.pathParam("word"), java.nio.charset.StandardCharsets.UTF_8)));
-        app.start(port);
     }
 
     private static Integer parseInteger(String value) {

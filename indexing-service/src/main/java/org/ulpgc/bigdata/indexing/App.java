@@ -8,7 +8,6 @@ import java.util.Map;
 
 public class App {
     public static void main(String[] args) {
-        IndexManager indexManager = new IndexManager();
         int port = Integer.parseInt(System.getenv().getOrDefault("INDEXING_PORT", "7002"));
 
         Gson gson = new Gson();
@@ -19,6 +18,18 @@ public class App {
 
         app.get("/health", ctx -> ctx.json(Map.of(
                 "service", "indexing-service", "status", "running")));
+
+        registerRoutes(app);
+
+        app.start(port);
+    }
+
+    /**
+     * Registers the indexing endpoints (without /health) on an existing
+     * Javalin instance. Used by this service and by the generic worker.
+     */
+    public static void registerRoutes(Javalin app) {
+        IndexManager indexManager = new IndexManager();
 
         app.post("/index/update/{book_id}", ctx -> {
             try {
@@ -61,8 +72,6 @@ public class App {
         app.get("/index/status", ctx -> ctx.json(indexManager.status()));
         app.post("/index/rebuild", ctx -> ctx.json(Map.of(
                 "books_processed", indexManager.reload(), "status", "reloaded")));
-
-        app.start(port);
     }
 
     private static Integer parseInteger(String value) {

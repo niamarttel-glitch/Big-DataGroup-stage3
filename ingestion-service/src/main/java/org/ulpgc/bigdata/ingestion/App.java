@@ -1,4 +1,3 @@
-
 package org.ulpgc.bigdata.ingestion;
 
 import com.google.gson.Gson;
@@ -14,6 +13,34 @@ public class App {
         int port = Integer.parseInt(
                 System.getenv().getOrDefault("INGESTION_PORT", "7001")
         );
+
+        Gson gson = new Gson();
+
+        Javalin app = Javalin.create(config -> {
+            config.jsonMapper(
+                    new io.javalin.json.JavalinGson(gson, true)
+            );
+        });
+
+        app.get("/health", ctx -> {
+            ctx.status(200);
+            ctx.result("Ingestion Service is running");
+        });
+
+        registerRoutes(app);
+
+        app.start(port);
+
+        System.out.println(
+                "Ingestion Service running on port " + port
+        );
+    }
+
+    /**
+     * Registers the ingestion endpoints (without /health) on an existing
+     * Javalin instance. Used by this service and by the generic worker.
+     */
+    public static void registerRoutes(Javalin app) throws IOException {
 
         String datalakePath = System.getenv().getOrDefault(
                 "INGESTION_DATALAKE_PATH",
@@ -41,19 +68,6 @@ public class App {
                 Path.of(repositoryPath)
         );
 
-        Gson gson = new Gson();
-
-        Javalin app = Javalin.create(config -> {
-            config.jsonMapper(
-                    new io.javalin.json.JavalinGson(gson, true)
-            );
-        });
-
-        app.get("/health", ctx -> {
-            ctx.status(200);
-            ctx.result("Ingestion Service is running");
-        });
-
         IngestionController controller = new IngestionController(
                 gutenbergClient,
                 storage,
@@ -61,11 +75,5 @@ public class App {
         );
 
         controller.registerRoutes(app);
-
-        app.start(port);
-
-        System.out.println(
-                "Ingestion Service running on port " + port
-        );
     }
 }
