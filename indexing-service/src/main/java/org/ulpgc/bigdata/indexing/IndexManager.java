@@ -52,14 +52,17 @@ public class IndexManager {
         save();
     }
 
-    public synchronized void rebuild() throws IOException {
+    /**
+     * Discards the in-memory index and reloads it from the persisted state file.
+     * The state file is never deleted. Returns the number of books loaded.
+     */
+    public synchronized int reload() {
         index.clear();
         documents.clear();
         termsByBook.clear();
-        if (Files.exists(statePath)) {
-            Files.delete(statePath);
-        }
-        lastUpdate = System.currentTimeMillis();
+        lastUpdate = 0;
+        load();
+        return documents.size();
     }
 
     public SearchResult search(String query, String author, String language, Integer year,
@@ -148,7 +151,8 @@ public class IndexManager {
                 });
             }
             lastUpdate = state.lastUpdate;
-        } catch (IOException | RuntimeException ignored) {
+        } catch (IOException | RuntimeException e) {
+            System.err.println("Could not load index state from " + statePath + ": " + e);
             documents.clear();
             termsByBook.clear();
             index.clear();

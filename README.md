@@ -46,7 +46,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File ".\scripts\integration-b
 The smoke test checks health, combined filters, empty results, invalid
 parameters, ingestion validation and workflow status. The integration
 benchmark records throughput, p50/p95/p99 latency, Java CPU time delta and
-Java working-set memory in `integration-benchmark.csv`.
+Java working-set memory in `docs/stage2-results/integration-benchmark.csv` (Stage 2 reference).
 
 The internal JMH benchmark is `IndexingBenchmark` and measures index updates
 with five warmup and ten measurement iterations.

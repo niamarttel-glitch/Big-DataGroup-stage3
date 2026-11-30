@@ -59,14 +59,8 @@ public class App {
         app.get("/index/search/{word}", ctx -> ctx.json(
                 indexManager.search(ctx.pathParam("word"), null, null, null, 0, 20)));
         app.get("/index/status", ctx -> ctx.json(indexManager.status()));
-        app.post("/index/rebuild", ctx -> {
-            try {
-                indexManager.rebuild();
-                ctx.json(Map.of("books_processed", 0, "status", "rebuilt"));
-            } catch (IOException e) {
-                ctx.status(500).json(Map.of("error", "Could not rebuild index"));
-            }
-        });
+        app.post("/index/rebuild", ctx -> ctx.json(Map.of(
+                "books_processed", indexManager.reload(), "status", "reloaded")));
 
         app.start(port);
     }

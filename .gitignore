@@ -42,6 +42,10 @@ $RECYCLE.BIN/
 datalake/
 datamarts/
 # Archivos locales del proyecto
-/data/
-/ingestion-service/data/
+# Estado de ejecucion de cualquier modulo (datalake, indice, workflow)
+**/data/
 /ingestion-service/requests.http
+
+# Resultados crudos locales (los resultados que se reportan van en docs/ o results/ con force-add)
+*.local.csv
+/integration-benchmark.csv
