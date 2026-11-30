@@ -15,15 +15,6 @@ public class App {
                 System.getenv().getOrDefault("CONTROL_PORT", "7000")
         );
 
-        IngestionClient ingestionClient = new IngestionClient();
-        IndexingClient indexingClient = new IndexingClient();
-
-        BookProcessingService bookProcessingService =
-                new BookProcessingService(
-                        ingestionClient,
-                        indexingClient
-                );
-
         Gson gson = new Gson();
         Javalin app = Javalin.create(config ->
                 config.jsonMapper(new io.javalin.json.JavalinGson(gson, true)));
@@ -32,6 +23,30 @@ public class App {
             ctx.status(200);
             ctx.result("Control Module is running");
         });
+
+        registerRoutes(app);
+
+        app.start(port);
+
+        System.out.println(
+                "Control Module running on port " + port
+        );
+    }
+
+    /**
+     * Registers the control endpoints (without /health) on an existing
+     * Javalin instance. Used by this service and by the generic worker.
+     */
+    public static void registerRoutes(Javalin app) {
+
+        IngestionClient ingestionClient = new IngestionClient();
+        IndexingClient indexingClient = new IndexingClient();
+
+        BookProcessingService bookProcessingService =
+                new BookProcessingService(
+                        ingestionClient,
+                        indexingClient
+                );
 
         app.post("/books/{book_id}/ingest", ctx -> {
 
@@ -80,11 +95,5 @@ public class App {
                 ctx.status(500).json(java.util.Map.of("error", "Workflow state unavailable"));
             }
         });
-
-        app.start(port);
-
-        System.out.println(
-                "Control Module running on port " + port
-        );
     }
 }
