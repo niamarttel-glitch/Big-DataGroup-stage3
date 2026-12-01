@@ -1,4 +1,4 @@
-# Architecture and Stage 3 evolution
+# Architecture (Stage 2 baseline and Stage 3 evolution)
 
 ```text
 Client
@@ -27,3 +27,18 @@ shared storage, workflow coordination should use a durable queue or workflow
 engine, and metrics should be exported to a central monitoring system.
 Indexing replicas would need a shared update log or partitioned index with
 replica recovery rather than independent local files.
+
+## Stage 3 status
+
+Implemented so far (see `docs/COORDINATION.md`):
+
+```text
+worker (roles chosen with WORKER_ROLES)  <--->  Hazelcast member
+   |                                               |
+   +-- ingest/index/search/control routes          +-- "tasks" map (leases, takeover)
+   +-- /internal/* coordination endpoints          +-- "documents" map (text + SHA-256)
+```
+
+The local JSON state stores of Stage 2 still exist inside each service; moving the
+workflow and document state to the cluster is the next step. Hazelcast is shared by
+both designs under comparison (A: full local index copies, B: distributed index).

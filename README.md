@@ -1,14 +1,48 @@
-# Stage 2 service-oriented architecture
+# Stage 3: distributed search cluster
 
-The project is a single-machine SOA implementation with four Java 17
-microservices:
+Search engine built in Stages 1-2, now running as interchangeable workers on a
+Hazelcast cluster. **Status: work in progress** (see "Current status").
 
-| Service | Port | Responsibility |
-|---|---:|---|
-| Control Module | 7000 | Orchestrates ingestion and indexing |
-| Ingestion Service | 7001 | Downloads and stores Gutenberg books |
-| Indexing Service | 7002 | Builds and persists the inverted index |
-| Search Service | 7003 | Exposes the public search API |
+## Prerequisites
+- JDK 17, Maven 3.9+
+- Open TCP port 5701 between the machines of the cluster (Hazelcast)
+- Python 3 (only for `scripts/node_task_matrix.py`)
+
+## Modules
+| Module | Purpose |
+|---|---|
+| `common` | Node identity (host, worker id, pid), request ids, structured JSON logs |
+| `coordination` | Hazelcast cluster config, task board with leases, shared document store |
+| `worker` | One jar that can be ingestor, indexer, searcher (and control) chosen with `WORKER_ROLES` |
+| `ingestion-service`, `indexing-service`, `search-service`, `control-module` | Stage 2 services, still runnable on their own |
+
+## Build
+```powershell
+mvn clean test
+mvn clean package
+```
+
+## Run a worker
+```powershell
+$env:WORKER_ROLES="ingest,index,search"; $env:WORKER_PORT="7010"
+$env:HZ_MEMBERS="<ip1>,<ip2>"        # IPs of the cluster machines
+.\scripts\start-worker.ps1          # Linux: ./scripts/start-worker.sh
+```
+Details: `worker/README.md` (roles, evidence) and `docs/COORDINATION.md`
+(cluster variables, task board guarantees, limits).
+
+## Current status
+Done: interchangeable roles, per-node evidence (headers + JSON logs), Hazelcast
+cluster, shared documents with SHA-256, task claiming with leases and takeover.
+
+Pending: worker loop that executes board tasks, Design A (versioned local index
+copies), Design B (distributed index), readiness-aware `/health`, discovery and
+routing, reconciliation script, benchmarks, fault tests, demo video
+(link: TODO).
+
+---
+
+# Stage 2 reference (single machine)
 
 ## Build and run
 
@@ -22,10 +56,10 @@ mvn package -DskipTests
 Run each shaded JAR in a separate terminal. Keep all four terminals open:
 
 ```powershell
-java -jar .\ingestion-service\target\ingestion-service-1.0.0-shaded.jar
-java -jar .\indexing-service\target\indexing-service-1.0.0-shaded.jar
-java -jar .\search-service\target\search-service-1.0.0-shaded.jar
-java -jar .\control-module\target\control-module-1.0.0-shaded.jar
+java -jar .\ingestion-service\target\ingestion-service-1.0.0.jar
+java -jar .\indexing-service\target\indexing-service-1.0.0.jar
+java -jar .\search-service\target\search-service-1.0.0.jar
+java -jar .\control-module\target\control-module-1.0.0.jar
 ```
 
 The services use `INGESTION_SERVICE_URL`, `INDEXING_SERVICE_URL` and
