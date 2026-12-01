@@ -14,5 +14,7 @@ $hzJvm = @(
   "--add-opens", "java.management/sun.management=ALL-UNNAMED",
   "--add-opens", "jdk.management/com.sun.management.internal=ALL-UNNAMED"
 )
-# stdout (JSON lines) goes to the log file; stderr stays in the console
-& java @hzJvm -jar $jar | Tee-Object -FilePath "logs\$($env:WORKER_ID).log" -Append
+# stdout (JSON lines) goes to the log file as UTF-8 and is also shown in the console;
+# stderr stays in the console. (Tee-Object would write UTF-16 on Windows PowerShell 5.1.)
+$log = "logs\$($env:WORKER_ID).log"
+& java @hzJvm -jar $jar | ForEach-Object { Add-Content -Path $log -Value $_ -Encoding UTF8; $_ }

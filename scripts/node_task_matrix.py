@@ -14,11 +14,23 @@ from collections import defaultdict
 ROLES = ["ingest", "index", "search"]
 
 
+def detect_encoding(path):
+    """Windows PowerShell may write logs as UTF-16; detect it from the BOM."""
+    with open(path, "rb") as handle:
+        start = handle.read(3)
+    if start[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return "utf-16"
+    if start == b"\xef\xbb\xbf":
+        return "utf-8-sig"
+    return "utf-8"
+
+
 def main(paths):
     counts = defaultdict(lambda: defaultdict(int))
     example = {}
+    events_read = 0
     for path in paths:
-        with open(path, encoding="utf-8", errors="replace") as handle:
+        with open(path, encoding=detect_encoding(path), errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line.startswith("{"):
@@ -29,6 +41,7 @@ def main(paths):
                     continue
                 if entry.get("event") != "request":
                     continue
+                events_read += 1
                 status = entry.get("status", 0)
                 role = entry.get("role")
                 if role not in ROLES or not (200 <= status < 400):
@@ -37,6 +50,7 @@ def main(paths):
                 counts[key][role] += 1
                 example.setdefault((key, role), entry.get("request_id"))
 
+    print(f"Read {events_read} request events from {len(paths)} file(s)", file=sys.stderr)
     header = ["host", "worker_id"] + ROLES
     print(" | ".join(header))
     for key in sorted(counts):
