@@ -16,6 +16,11 @@ public class GutenbergClient {
     private static final String END_MARKER =
             "*** END OF THE PROJECT GUTENBERG EBOOK";
 
+    /** Source of the books. Override with GUTENBERG_BASE_URL to use a local mirror. */
+    private static final String BASE_URL = System.getenv()
+            .getOrDefault("GUTENBERG_BASE_URL", "https://www.gutenberg.org/cache/epub")
+            .replaceAll("/+$", "");
+
     private final HttpClient httpClient;
 
     public GutenbergClient() {
@@ -33,8 +38,7 @@ public class GutenbergClient {
             throws IOException, InterruptedException,
             BookNotFoundException, GutenbergRequestException {
 
-        String url = "https://www.gutenberg.org/cache/epub/"
-                + bookId + "/pg" + bookId + ".txt";
+        String url = BASE_URL + "/" + bookId + "/pg" + bookId + ".txt";
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))
